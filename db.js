@@ -38,6 +38,7 @@ window.DB = (function () {
   let partTotal = 0;           // 目录声明的总长度，用于校验拼接是否完整
   let partWarnTimer = null;
   let partManifest = '';       // 当前目录原文（用于三家 broker 重复投递时去重）
+  let partMismatchAt = 0;      // 首次出现「新旧分片混拼导致长度不符」的时间，用于节流与自愈
   let lastOkManifest = '';     // 最近一次成功组装并合并的目录
   let lastPartCount = 0;       // 上次发布用了几片（用于清除残留的过期分片）
   let publishSeq = 0;          // 发布序号：分片是限速异步发的，新发布要让旧的半截作废
@@ -689,6 +690,9 @@ window.DB = (function () {
     try {
       const inc = unpackPayload(payload);
       if (!inc || !inc.db) return;
+      /* 线上已回到「单包」模式（GZ1 或明文）：清掉残留的分片接收状态，
+         否则孤立旧分片可能触发一次不该有的分片重组。 */
+      resetSplitState();
       migrateState();
       remoteShadow = inc.db;                        // 记住线上长什么样，用于上传前自检
       remoteShadowVer = inc.version || 0;
@@ -720,16 +724,24 @@ window.DB = (function () {
     if (!parts) {
       live().forEach(c => { try { c.cli.publish(baseTopic(), payload, { qos: 0, retain: true }); sent++; } catch (e) {} });
     } else {
-      live().forEach(c => {
-        try { c.cli.publish(baseTopic(), SPLIT_PREFIX + parts.length + ':' + payload.length, { qos: 0, retain: true }); sent++; }
-        catch (e) {}
-      });
+      /* 顺序至关重要（2026-12-22 事故修复）：先逐片发送所有分片，最后一片发完才发目录。
+         若先发目录，接收端（含发布者自己）会立刻拿 broker 上上一轮残留的旧分片去拼新目录，
+         长度必然不符并报「线上数据分片长度不符」，随后新到的分片又因 partExpect 已清零
+         被全部忽略 —— 表现为设备一直弹红错、数据怎么都同步不过来。 */
       /* 限速逐片发：一口气推十几片大消息会被 broker 丢掉（实测丢 3 片），必须间隔 */
       const targets = live();
+      let doneParts = 0;
       parts.forEach((p, i) => {
         setTimeout(() => {
           if (seq !== publishSeq) return;               // 已有更新的发布，放弃这次半截的
           targets.forEach(c => { try { c.cli.publish(partTopic(i), p, { qos: 0, retain: true }); } catch (e) {} });
+          if (++doneParts === parts.length) {
+            targets.forEach(c => {
+              try { c.cli.publish(baseTopic(), SPLIT_PREFIX + parts.length + ':' + payload.length, { qos: 0, retain: true }); sent++; }
+              catch (e) {}
+            });
+            if (sent > 0) lastPublishAt = Date.now();
+          }
         }, i * PART_DELAY);
       });
     }
@@ -761,6 +773,7 @@ window.DB = (function () {
     partExpect = n;
     partTotal = parseInt(m[1], 10) || 0;
     partManifest = body;
+    partMismatchAt = 0;
     /* 绝不在这里清空 partBuf！真实 broker 的 retained 消息到达顺序不保证，
        分片常常比目录先到 —— 一清空就永远凑不齐（表现为「数据死活同步不过来」）。
        旧分片的安全性由两道保险兜住：新分片会覆盖同序号旧片；拼错则长度校验拦下。 */
@@ -780,18 +793,29 @@ window.DB = (function () {
     partBuf[idx] = s;
     tryAssemble();
   }
+  function resetSplitState() {
+    partExpect = 0; partTotal = 0; partManifest = ''; partMismatchAt = 0;
+    if (partWarnTimer) { clearTimeout(partWarnTimer); partWarnTimer = null; }
+  }
   function tryAssemble() {
     if (!partExpect) return;
     for (let i = 0; i < partExpect; i++) if (typeof partBuf[i] !== 'string') return;
     let s = '';
     for (let i = 0; i < partExpect; i++) s += partBuf[i];
     const total = partTotal, mani = partManifest;
-    partExpect = 0; partTotal = 0; partManifest = '';
-    if (partWarnTimer) { clearTimeout(partWarnTimer); partWarnTimer = null; }
     if (total && s.length !== total) {
-      notifySync('线上数据分片长度不符（' + s.length + '≠' + total + '），已跳过以免写坏数据', true);
+      /* 新旧分片短暂混拼（旧版设备仍先发目录、后发分片，或目录先于最后一片到达）：
+         不要立刻作废本轮，否则后面逐片到达的新分片会被 partExpect=0 全部忽略，
+         页面就一直卡在「长度不符」而永远同步不过来。
+         保留期望让新片覆盖旧片后自动重新拼装；只有持续 5 秒仍不符才报警并放弃本轮。 */
+      if (!partMismatchAt) partMismatchAt = Date.now();
+      else if (Date.now() - partMismatchAt > 5000) {
+        notifySync('线上数据分片长度不符（' + s.length + '≠' + total + '），已跳过以免写坏数据', true);
+        resetSplitState();
+      }
       return;
     }
+    resetSplitState();
     /* 三家 broker 各会送来一份相同的目录与分片，去重只处理一次，避免重复合并开销 */
     if (mani && mani === lastOkManifest) return;
     lastOkManifest = mani;
